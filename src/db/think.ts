@@ -1,4 +1,4 @@
-import { and, asc, desc, eq, inArray } from 'drizzle-orm';
+import { and, asc, desc, eq, inArray, lt, sql } from 'drizzle-orm';
 import type { ThinkHistoryTurn } from '../lib/gemini.ts';
 import type {
   ContextDomainKey,
@@ -159,6 +159,29 @@ export async function getOwnedThinkConversation(
     .select()
     .from(aiConversations)
     .where(and(eq(aiConversations.id, conversationId), eq(aiConversations.userId, userId)))
+    .limit(1);
+
+  return row ?? null;
+}
+
+export async function getOwnedAssistantThinkMessage(
+  userId: number,
+  messageId: number
+): Promise<{ id: number; conversationId: number; content: string } | null> {
+  const [row] = await db
+    .select({
+      id: aiMessages.id,
+      conversationId: aiMessages.conversationId,
+      content: aiMessages.content,
+    })
+    .from(aiMessages)
+    .where(
+      and(
+        eq(aiMessages.id, messageId),
+        eq(aiMessages.userId, userId),
+        eq(aiMessages.role, 'assistant')
+      )
+    )
     .limit(1);
 
   return row ?? null;
@@ -344,6 +367,117 @@ export async function getLatestAssistantPreviousTurnMeta(
   };
 }
 
+type DbTurnExecutor = Pick<typeof db, 'select'>;
+
+async function loadPersistedTurnResult(
+  executor: DbTurnExecutor,
+  params: {
+    userId: number;
+    conversation: AiConversationRecord;
+    assistantRow: AiMessageRecord;
+  }
+): Promise<{
+  conversation: ThinkConversationSummary;
+  userMessage: ThinkMessageDTO;
+  assistantMessage: ThinkMessageDTO;
+  quota: ThinkQuotaStatus;
+}> {
+  const [userRow] = await executor
+    .select()
+    .from(aiMessages)
+    .where(
+      and(
+        eq(aiMessages.conversationId, params.conversation.id),
+        eq(aiMessages.userId, params.userId),
+        eq(aiMessages.role, 'user'),
+        lt(aiMessages.id, params.assistantRow.id)
+      )
+    )
+    .orderBy(desc(aiMessages.id))
+    .limit(1);
+
+  const actionRows = await executor
+    .select()
+    .from(aiActionRecords)
+    .where(
+      and(
+        eq(aiActionRecords.messageId, params.assistantRow.id),
+        eq(aiActionRecords.userId, params.userId)
+      )
+    )
+    .orderBy(asc(aiActionRecords.id));
+
+  const allMsgs = await executor
+    .select({ id: aiMessages.id })
+    .from(aiMessages)
+    .where(
+      and(
+        eq(aiMessages.conversationId, params.conversation.id),
+        eq(aiMessages.userId, params.userId)
+      )
+    );
+
+  const quota = await getUserDailyQuotaStatus(params.userId, executor as typeof db);
+  const actions = actionRows.map(serializeThinkActionRecord);
+
+  const fallbackUserRow: AiMessageRecord = userRow ?? {
+    id: params.assistantRow.id,
+    conversationId: params.conversation.id,
+    userId: params.userId,
+    role: 'user',
+    content: '',
+    responseMeta: null,
+    model: null,
+    createdAt: params.assistantRow.createdAt,
+  };
+
+  return {
+    conversation: serializeThinkConversation(params.conversation, {
+      messageCount: allMsgs.length,
+      lastMessagePreview: buildPreviewSnippet(params.assistantRow.content),
+    }),
+    userMessage: serializeThinkMessage(fallbackUserRow, []),
+    assistantMessage: serializeThinkMessage(params.assistantRow, actions),
+    quota,
+  };
+}
+
+export async function findPersistedTurnByClientRequestId(params: {
+  userId: number;
+  conversationId: number;
+  clientRequestId: string;
+}): Promise<{
+  conversation: ThinkConversationSummary;
+  userMessage: ThinkMessageDTO;
+  assistantMessage: ThinkMessageDTO;
+  quota: ThinkQuotaStatus;
+} | null> {
+  const conv = await getOwnedThinkConversation(params.userId, params.conversationId);
+  if (!conv) return null;
+
+  const [existingAssistant] = await db
+    .select()
+    .from(aiMessages)
+    .where(
+      and(
+        eq(aiMessages.conversationId, params.conversationId),
+        eq(aiMessages.userId, params.userId),
+        eq(aiMessages.role, 'assistant'),
+        sql`${aiMessages.responseMeta}->>'clientRequestId' = ${params.clientRequestId}`
+      )
+    )
+    .orderBy(desc(aiMessages.id))
+    .limit(1);
+
+  if (!existingAssistant) return null;
+
+  return loadPersistedTurnResult(db, {
+    userId: params.userId,
+    conversation: conv,
+    assistantRow: existingAssistant,
+  });
+}
+
 export async function persistThinkTurnWithQuotaCheck(params: {
   userId: number;
   conversationId: number;
@@ -353,6 +487,7 @@ export async function persistThinkTurnWithQuotaCheck(params: {
   model: string;
   suggestedTitle?: string;
   proposedActions?: NormalizedCandidateAction[];
+  clientRequestId?: string;
 }): Promise<{
   conversation: ThinkConversationSummary;
   userMessage: ThinkMessageDTO;
@@ -361,7 +496,6 @@ export async function persistThinkTurnWithQuotaCheck(params: {
 } | null> {
   const result = await db.transaction(async (tx) => {
     await lockUserQuotaTransaction(tx, params.userId);
-    await assertUserDailyQuotaAvailable(params.userId, tx);
 
     const [conv] = await tx
       .select()
@@ -372,6 +506,32 @@ export async function persistThinkTurnWithQuotaCheck(params: {
       .limit(1);
 
     if (!conv) return null;
+
+    if (params.clientRequestId) {
+      const [existingAssistant] = await tx
+        .select()
+        .from(aiMessages)
+        .where(
+          and(
+            eq(aiMessages.conversationId, params.conversationId),
+            eq(aiMessages.userId, params.userId),
+            eq(aiMessages.role, 'assistant'),
+            sql`${aiMessages.responseMeta}->>'clientRequestId' = ${params.clientRequestId}`
+          )
+        )
+        .orderBy(desc(aiMessages.id))
+        .limit(1);
+
+      if (existingAssistant) {
+        return loadPersistedTurnResult(tx, {
+          userId: params.userId,
+          conversation: conv,
+          assistantRow: existingAssistant,
+        });
+      }
+    }
+
+    await assertUserDailyQuotaAvailable(params.userId, tx);
 
     const userCreatedAt = new Date();
     const assistantCreatedAt = new Date(userCreatedAt.getTime() + 1);
@@ -389,6 +549,10 @@ export async function persistThinkTurnWithQuotaCheck(params: {
       })
       .returning();
 
+    const storedAssistantMeta: ThinkMessageMeta | null = params.clientRequestId
+      ? { ...(params.assistantMeta ?? {}), clientRequestId: params.clientRequestId }
+      : params.assistantMeta;
+
     const [insertedAssistant] = await tx
       .insert(aiMessages)
       .values({
@@ -396,7 +560,7 @@ export async function persistThinkTurnWithQuotaCheck(params: {
         userId: params.userId,
         role: 'assistant',
         content: params.assistantContent,
-        responseMeta: params.assistantMeta,
+        responseMeta: storedAssistantMeta,
         model: params.model,
         createdAt: assistantCreatedAt,
       })

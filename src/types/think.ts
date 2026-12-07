@@ -198,6 +198,7 @@ export interface ThinkMessageMetaDTO {
   context?: ThinkMessageContextMetaDTO;
   insufficientContext?: boolean;
   uncertaintyNote?: string | null;
+  clientRequestId?: string;
 }
 
 export interface ThinkQuotaStatus {
@@ -247,3 +248,26 @@ export interface ThinkActionApproveResult {
 export interface ThinkActionRejectResult {
   action: ThinkActionRecordDTO;
 }
+
+export type ThinkAllowedVoiceMimeType =
+  | 'audio/webm'
+  | 'audio/mp4'
+  | 'audio/ogg'
+  | 'audio/wav'
+  | 'audio/mpeg';
+
+export type ThinkPrebuiltVoiceName = 'Puck' | 'Charon' | 'Kore' | 'Fenrir' | 'Zephyr';
+
+export interface ThinkTranscribeVoiceResult {
+  transcript: string;
+  truncated: boolean;
+  model: string;
+}
+
+export interface ThinkSpeechAudioResult {
+  blob: Blob;
+  mimeType: string;
+  model: string | null;
+  truncated: boolean;
+}
+

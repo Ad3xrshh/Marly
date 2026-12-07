@@ -14,6 +14,8 @@ const DEFAULT_THINK_MODEL = 'gemini-4-hydrogen';
 
 let cachedApiKey: string | null = null;
 let cachedClient: GoogleGenAI | null = null;
+let cachedV1BetaApiKey: string | null = null;
+let cachedV1BetaClient: GoogleGenAI | null = null;
 
 export class GeminiConfigurationError extends Error {
   code: string;
@@ -47,7 +49,7 @@ export function isGeminiConfigured(): boolean {
   return Boolean(apiKey && apiKey.length > 0 && apiKey !== 'MY_GEMINI_API_KEY');
 }
 
-function getGeminiClient(): GoogleGenAI {
+function readConfiguredGeminiApiKey(): string {
   const apiKey = process.env.GEMINI_API_KEY?.trim();
   if (!apiKey || apiKey === 'MY_GEMINI_API_KEY') {
     throw new GeminiConfigurationError(
@@ -55,6 +57,11 @@ function getGeminiClient(): GoogleGenAI {
       'GEMINI_NOT_CONFIGURED'
     );
   }
+  return apiKey;
+}
+
+export function getGeminiClient(): GoogleGenAI {
+  const apiKey = readConfiguredGeminiApiKey();
 
   if (!cachedClient || cachedApiKey !== apiKey) {
     cachedClient = new GoogleGenAI({
@@ -69,6 +76,25 @@ function getGeminiClient(): GoogleGenAI {
   }
 
   return cachedClient;
+}
+
+export function getGeminiV1BetaClient(): GoogleGenAI {
+  const apiKey = readConfiguredGeminiApiKey();
+
+  if (!cachedV1BetaClient || cachedV1BetaApiKey !== apiKey) {
+    cachedV1BetaClient = new GoogleGenAI({
+      apiKey,
+      apiVersion: 'v1beta',
+      httpOptions: {
+        headers: {
+          'User-Agent': 'aistudio-build',
+        },
+      },
+    });
+    cachedV1BetaApiKey = apiKey;
+  }
+
+  return cachedV1BetaClient;
 }
 
 const REFERENCE_ENTITY_TYPES = [
@@ -517,6 +543,72 @@ export function buildThinkGeminiConfigAndContents(params: {
   };
 }
 
+function stripOptionalJsonFence(text: string): string {
+  const fenceMatch = /^```(?:json)?\s*\r?\n([\s\S]*?)\r?\n```$/i.exec(text);
+  return fenceMatch ? fenceMatch[1].trim() : text;
+}
+
+function normalizeGeminiRawPayload(raw: unknown): unknown {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+    return raw;
+  }
+
+  const obj = { ...(raw as Record<string, unknown>) };
+
+  if (typeof obj.reply === 'string') {
+    const trimmedReply = obj.reply.trim();
+    obj.reply = trimmedReply.length > 12000 ? trimmedReply.slice(0, 12000).trimEnd() : trimmedReply;
+  }
+
+  if (obj.suggestedTitle === null) {
+    delete obj.suggestedTitle;
+  } else if (typeof obj.suggestedTitle === 'string') {
+    const trimmedTitle = obj.suggestedTitle.trim();
+    obj.suggestedTitle =
+      trimmedTitle.length > 120 ? trimmedTitle.slice(0, 120).trimEnd() : trimmedTitle;
+  }
+
+  if (obj.highlights === null) {
+    obj.highlights = [];
+  } else if (Array.isArray(obj.highlights)) {
+    obj.highlights = obj.highlights
+      .filter((item): item is string => typeof item === 'string')
+      .map((item) => item.trim())
+      .filter((item) => item.length > 0)
+      .slice(0, 4)
+      .map((item) => (item.length > 240 ? item.slice(0, 240).trimEnd() : item));
+  }
+
+  if (obj.followUpSuggestions === null) {
+    obj.followUpSuggestions = [];
+  } else if (Array.isArray(obj.followUpSuggestions)) {
+    obj.followUpSuggestions = obj.followUpSuggestions
+      .filter((item): item is string => typeof item === 'string')
+      .map((item) => item.trim())
+      .filter((item) => item.length > 0)
+      .slice(0, 3)
+      .map((item) => (item.length > 160 ? item.slice(0, 160).trimEnd() : item));
+  }
+
+  if (obj.proposedActions === null) {
+    obj.proposedActions = [];
+  }
+  if (obj.references === null) {
+    obj.references = [];
+  }
+  if (obj.evidence === null) {
+    obj.evidence = [];
+  }
+  if (obj.insufficientContext === null) {
+    obj.insufficientContext = false;
+  }
+  if (obj.uncertaintyNote !== undefined && obj.uncertaintyNote !== null && typeof obj.uncertaintyNote !== 'string') {
+    obj.uncertaintyNote = null;
+  }
+
+  return obj;
+}
+
 export function parseAndValidateGeminiPayload(rawText: string | undefined): GeminiStructuredMessageResponse {
   const trimmed = rawText?.trim();
   if (!trimmed) {
@@ -529,7 +621,7 @@ export function parseAndValidateGeminiPayload(rawText: string | undefined): Gemi
 
   let rawJson: unknown;
   try {
-    rawJson = JSON.parse(trimmed);
+    rawJson = JSON.parse(stripOptionalJsonFence(trimmed));
   } catch {
     throw new GeminiApiError(
       'THINK received an invalid structured response from Gemini. Please try again.',
@@ -538,7 +630,8 @@ export function parseAndValidateGeminiPayload(rawText: string | undefined): Gemi
     );
   }
 
-  const validated = geminiStructuredMessageResponseSchema.safeParse(rawJson);
+  const normalized = normalizeGeminiRawPayload(rawJson);
+  const validated = geminiStructuredMessageResponseSchema.safeParse(normalized);
   if (!validated.success) {
     throw new GeminiApiError(
       'THINK received an unexpected response format from Gemini. Please try again.',
@@ -550,7 +643,7 @@ export function parseAndValidateGeminiPayload(rawText: string | undefined): Gemi
   return validated.data;
 }
 
-function classifyGeminiError(error: unknown): GeminiApiError {
+export function classifyGeminiError(error: unknown): GeminiApiError {
   if (error instanceof GeminiConfigurationError) {
     return new GeminiApiError(error.message, 503, error.code);
   }
@@ -594,6 +687,22 @@ function classifyGeminiError(error: unknown): GeminiApiError {
       'The configured THINK AI model is currently unavailable on the server.',
       503,
       'GEMINI_MODEL_UNAVAILABLE'
+    );
+  }
+
+  if (
+    lower.includes('invalid_argument') ||
+    lower.includes('unable to process') ||
+    lower.includes('unsupported mime') ||
+    lower.includes('unsupported audio') ||
+    lower.includes('"code":400') ||
+    lower.includes('status 400') ||
+    lower.includes('400 bad request')
+  ) {
+    return new GeminiApiError(
+      'THINK could not process this request with Gemini. Please adjust your input and try again.',
+      400,
+      'GEMINI_INVALID_ARGUMENT'
     );
   }
 
@@ -674,6 +783,11 @@ export async function generateThinkReply(params: {
       model,
     };
   } catch (error) {
-    throw classifyGeminiError(error);
+    const classified = classifyGeminiError(error);
+    const detail = error instanceof Error ? error.message : String(error ?? 'Unknown error');
+    console.error(
+      `[THINK Chat] Reply generation failed (${classified.code}, status=${classified.status}): ${detail.slice(0, 300)}`
+    );
+    throw classified;
   }
 }

@@ -1,11 +1,17 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
+  AlertCircle,
   Compass,
+  Loader2,
   LogIn,
+  Mic,
   PanelLeft,
   Plus,
   RefreshCw,
+  RotateCcw,
   Send,
+  Square,
+  X,
 } from 'lucide-react';
 import {
   Button,
@@ -30,6 +36,7 @@ import {
   rejectThinkActionRequest,
   sendThinkMessageRequest,
   ThinkApiError,
+  transcribeThinkVoiceRequest,
   updateThinkConversationContextRequest,
 } from '../../services/thinkApi';
 import type {
@@ -41,12 +48,27 @@ import type {
   ThinkQuotaStatus,
 } from '../../types/think';
 import { ConversationSidebar } from './components/ConversationSidebar';
-import { MessageList } from './components/MessageList';
+import {
+  MessageList,
+  type MessageVoicePlaybackControls,
+} from './components/MessageList';
 import type { ThinkEntityOptions } from './components/PlanActionEditor';
+import { useVoicePlayer } from './hooks/useVoicePlayer';
+import { useVoiceRecorder } from './hooks/useVoiceRecorder';
 import {
   getContextSourceOption,
   THINK_CONTEXT_SOURCE_OPTIONS,
 } from './utils/groundingUi';
+import {
+  shouldAutoSpeakTurnResponse,
+  type VoiceTurnOrigin,
+} from './utils/voicePlayback';
+import {
+  blobToBase64Audio,
+  formatRecordingDuration,
+  mergeTranscriptIntoComposer,
+  type RecordedVoiceClip,
+} from './utils/voiceRecording';
 
 const MAX_PROMPT_LENGTH = 2000;
 
@@ -80,16 +102,49 @@ export function ThinkPage({ onNavigate }: ThinkPageProps) {
 
   const [listError, setListError] = useState<string | null>(null);
   const [sendError, setSendError] = useState<string | null>(null);
-  const [failedPrompt, setFailedPrompt] = useState<string | null>(null);
+  const [failedSubmission, setFailedSubmission] = useState<{
+    prompt: string;
+    conversationId: number | null;
+    clientRequestId: string;
+    origin: VoiceTurnOrigin;
+  } | null>(null);
 
   const [draftContextSource, setDraftContextSource] = useState<ThinkContextSource>('general');
   const [composerText, setComposerText] = useState('');
+  const [autoSendVoice, setAutoSendVoice] = useState(false);
+  const [speakReplies, setSpeakReplies] = useState(false);
+  const [isTranscribing, setIsTranscribing] = useState(false);
+  const [voiceError, setVoiceError] = useState<string | null>(null);
+  const [retryableVoiceClip, setRetryableVoiceClip] = useState<RecordedVoiceClip | null>(null);
   const [mobileDrawerOpen, setMobileDrawerOpen] = useState(false);
   const [deleteTarget, setDeleteTarget] = useState<ThinkConversationSummary | null>(null);
 
   const threadEndRef = useRef<HTMLDivElement | null>(null);
+  const composerInputRef = useRef<HTMLTextAreaElement | null>(null);
   const activeConversationIdRef = useRef<number | null>(null);
   activeConversationIdRef.current = activeConversationId;
+  const composerTextRef = useRef(composerText);
+  composerTextRef.current = composerText;
+  const autoSendVoiceRef = useRef(autoSendVoice);
+  autoSendVoiceRef.current = autoSendVoice;
+  const speakRepliesRef = useRef(speakReplies);
+  speakRepliesRef.current = speakReplies;
+  const hasVoiceDraftRef = useRef(false);
+  const autoSpokenMessageIdsRef = useRef<Set<number>>(new Set());
+  const isSendingRef = useRef(isSending);
+  isSendingRef.current = isSending;
+  const isTranscribingRef = useRef(isTranscribing);
+  isTranscribingRef.current = isTranscribing;
+  const quotaRef = useRef(quota);
+  quotaRef.current = quota;
+  const isMountedRef = useRef(true);
+  const transcriptionCounterRef = useRef(0);
+  const transcriptionSessionRef = useRef<{
+    sessionId: number;
+    conversationId: number | null;
+    controller: AbortController;
+  } | null>(null);
+  const transcribeClipRef = useRef<(clip: RecordedVoiceClip) => Promise<void>>(async () => {});
 
   const entityOptions: ThinkEntityOptions = useMemo(
     () => ({ tasks, projects, goals }),
@@ -160,7 +215,7 @@ export function ThinkPage({ onNavigate }: ThinkPageProps) {
       if (!token) return;
       setIsLoadingMessages(true);
       setSendError(null);
-      setFailedPrompt(null);
+      setFailedSubmission(null);
       setActionErrors({});
       try {
         const detail = await fetchThinkConversationDetail(token, conversationId);
@@ -190,14 +245,94 @@ export function ThinkPage({ onNavigate }: ThinkPageProps) {
     [getAccessToken]
   );
 
+  const {
+    isSupported: isVoicePlaybackSupported,
+    status: voicePlaybackStatus,
+    activeMessageId: voicePlaybackMessageId,
+    error: voicePlaybackError,
+    playMessage: playAssistantMessage,
+    stop: stopVoicePlayback,
+    clearError: clearVoicePlaybackError,
+    clearCache: clearVoicePlaybackCache,
+  } = useVoicePlayer({
+    getAccessToken,
+  });
+
+  const voicePlaybackControls = useMemo<MessageVoicePlaybackControls>(
+    () => ({
+      isSupported: isVoicePlaybackSupported,
+      status: voicePlaybackStatus,
+      activeMessageId: voicePlaybackMessageId,
+      error: voicePlaybackError,
+      onPlayMessage: (messageId) => {
+        void playAssistantMessage(messageId);
+      },
+      onStopPlayback: stopVoicePlayback,
+      onDismissError: clearVoicePlaybackError,
+    }),
+    [
+      clearVoicePlaybackError,
+      isVoicePlaybackSupported,
+      playAssistantMessage,
+      stopVoicePlayback,
+      voicePlaybackError,
+      voicePlaybackMessageId,
+      voicePlaybackStatus,
+    ]
+  );
+
+  const recorder = useVoiceRecorder({
+    disabled: isSending || isTranscribing || (quota !== null && quota.remaining <= 0),
+    onRecorded: (clip) => {
+      void transcribeClipRef.current(clip);
+    },
+  });
+
+  const cancelVoiceRecordingRef = useRef(recorder.cancelRecording);
+  cancelVoiceRecordingRef.current = recorder.cancelRecording;
+
+  const cancelTranscriptionOnly = useCallback(() => {
+    if (transcriptionSessionRef.current) {
+      transcriptionSessionRef.current.controller.abort();
+      transcriptionSessionRef.current = null;
+    }
+    isTranscribingRef.current = false;
+    setIsTranscribing(false);
+  }, []);
+
+  const resetVoiceInteraction = useCallback(() => {
+    cancelVoiceRecordingRef.current();
+    cancelTranscriptionOnly();
+    stopVoicePlayback();
+    setVoiceError(null);
+    setRetryableVoiceClip(null);
+  }, [cancelTranscriptionOnly, stopVoicePlayback]);
+
+  useEffect(() => {
+    isMountedRef.current = true;
+    return () => {
+      isMountedRef.current = false;
+      if (transcriptionSessionRef.current) {
+        transcriptionSessionRef.current.controller.abort();
+        transcriptionSessionRef.current = null;
+      }
+    };
+  }, []);
+
   const loadWorkspace = useCallback(async () => {
     if (!user) {
+      resetVoiceInteraction();
+      clearVoicePlaybackCache();
+      setSpeakReplies(false);
+      hasVoiceDraftRef.current = false;
+      autoSpokenMessageIdsRef.current.clear();
       setConversations([]);
       setActiveConversationId(null);
       setMessages([]);
       setQuota(null);
       setListError(null);
       setSendError(null);
+      setFailedSubmission(null);
       setActionErrors({});
       return;
     }
@@ -240,7 +375,7 @@ export function ThinkPage({ onNavigate }: ThinkPageProps) {
     } finally {
       setIsLoadingList(false);
     }
-  }, [user, getAccessToken, loadConversationDetail]);
+  }, [user, getAccessToken, loadConversationDetail, resetVoiceInteraction, clearVoicePlaybackCache]);
 
   useEffect(() => {
     if (!isAuthLoading) {
@@ -255,20 +390,24 @@ export function ThinkPage({ onNavigate }: ThinkPageProps) {
   const handleSelectConversation = useCallback(
     (conversationId: number) => {
       if (conversationId === activeConversationIdRef.current || isSending) return;
+      hasVoiceDraftRef.current = false;
+      resetVoiceInteraction();
       setActiveConversationId(conversationId);
       activeConversationIdRef.current = conversationId;
       void loadConversationDetail(conversationId);
     },
-    [isSending, loadConversationDetail]
+    [isSending, loadConversationDetail, resetVoiceInteraction]
   );
 
   const handleCreateConversation = useCallback(async () => {
     const token = await getAccessToken();
     if (!token || isCreatingThread || isSending) return;
 
+    hasVoiceDraftRef.current = false;
+    resetVoiceInteraction();
     setIsCreatingThread(true);
     setSendError(null);
-    setFailedPrompt(null);
+    setFailedSubmission(null);
     setActionErrors({});
     try {
       const initialSource = activeConversationIdRef.current ? 'general' : draftContextSource;
@@ -293,7 +432,14 @@ export function ThinkPage({ onNavigate }: ThinkPageProps) {
     } finally {
       setIsCreatingThread(false);
     }
-  }, [draftContextSource, getAccessToken, isCreatingThread, isSending, pushToast]);
+  }, [
+    draftContextSource,
+    getAccessToken,
+    isCreatingThread,
+    isSending,
+    pushToast,
+    resetVoiceInteraction,
+  ]);
 
   const handleChangeContextSource = useCallback(
     async (nextSource: ThinkContextSource) => {
@@ -345,6 +491,8 @@ export function ThinkPage({ onNavigate }: ThinkPageProps) {
       setConversations(remaining);
 
       if (activeConversationIdRef.current === deleteTarget.id) {
+        hasVoiceDraftRef.current = false;
+        resetVoiceInteraction();
         if (remaining.length > 0) {
           const nextId = remaining[0].id;
           setActiveConversationId(nextId);
@@ -354,6 +502,8 @@ export function ThinkPage({ onNavigate }: ThinkPageProps) {
           setActiveConversationId(null);
           activeConversationIdRef.current = null;
           setMessages([]);
+          setSendError(null);
+          setFailedSubmission(null);
         }
       }
 
@@ -365,7 +515,14 @@ export function ThinkPage({ onNavigate }: ThinkPageProps) {
     } finally {
       setIsDeleting(false);
     }
-  }, [deleteTarget, getAccessToken, conversations, loadConversationDetail, pushToast]);
+  }, [
+    deleteTarget,
+    getAccessToken,
+    conversations,
+    loadConversationDetail,
+    pushToast,
+    resetVoiceInteraction,
+  ]);
 
   const handleApproveAction = useCallback(
     async (actionId: number, editedPayload?: Record<string, unknown>) => {
@@ -460,10 +617,22 @@ export function ThinkPage({ onNavigate }: ThinkPageProps) {
     [busyActionIds, getAccessToken, pushToast, replaceActionInMessages]
   );
 
+  const failedSubmissionRef = useRef(failedSubmission);
+  failedSubmissionRef.current = failedSubmission;
+
   const submitPrompt = useCallback(
-    async (rawText: string) => {
+    async (
+      rawText: string,
+      options?: {
+        clearComposerOnSuccess?: boolean;
+        clientRequestId?: string;
+        conversationId?: number | null;
+        origin?: VoiceTurnOrigin;
+      }
+    ) => {
+      const clearComposerOnSuccess = options?.clearComposerOnSuccess ?? true;
       const trimmed = rawText.trim();
-      if (!trimmed || isSending) return;
+      if (!trimmed || isSendingRef.current) return;
       if (trimmed.length > MAX_PROMPT_LENGTH) {
         setSendError(`Message must be ${MAX_PROMPT_LENGTH} characters or fewer.`);
         return;
@@ -472,11 +641,39 @@ export function ThinkPage({ onNavigate }: ThinkPageProps) {
       const token = await getAccessToken();
       if (!token) return;
 
+      stopVoicePlayback();
+
+      let targetConversationId =
+        options?.conversationId !== undefined
+          ? options.conversationId
+          : activeConversationIdRef.current;
+
+      const priorFailure = failedSubmissionRef.current;
+      const isRetryingPriorFailure =
+        Boolean(priorFailure) &&
+        priorFailure?.prompt === trimmed &&
+        priorFailure?.conversationId === targetConversationId;
+
+      const clientRequestId =
+        options?.clientRequestId ??
+        (isRetryingPriorFailure && priorFailure
+          ? priorFailure.clientRequestId
+          : typeof globalThis.crypto?.randomUUID === 'function'
+            ? globalThis.crypto.randomUUID()
+            : `think_${Date.now()}_${Math.random().toString(36).slice(2, 10)}`);
+
+      const turnOrigin: VoiceTurnOrigin =
+        options?.origin ??
+        (isRetryingPriorFailure && priorFailure
+          ? priorFailure.origin
+          : hasVoiceDraftRef.current
+            ? 'voice'
+            : 'typed');
+
+      isSendingRef.current = true;
       setIsSending(true);
       setSendError(null);
-      setFailedPrompt(null);
-
-      let targetConversationId = activeConversationIdRef.current;
+      setFailedSubmission(null);
 
       try {
         if (!targetConversationId) {
@@ -498,7 +695,9 @@ export function ThinkPage({ onNavigate }: ThinkPageProps) {
           targetConversationId = created.id;
         }
 
-        const result = await sendThinkMessageRequest(token, targetConversationId, trimmed);
+        const result = await sendThinkMessageRequest(token, targetConversationId, trimmed, {
+          clientRequestId,
+        });
         if (
           !result ||
           !result.userMessage ||
@@ -521,13 +720,34 @@ export function ThinkPage({ onNavigate }: ThinkPageProps) {
           quota: updatedQuota,
         } = result;
 
-        setMessages((prev) => [...prev, userMessage, assistantMessage]);
+        setMessages((prev) => {
+          const byId = new Map(prev.map((m) => [m.id, m]));
+          byId.set(userMessage.id, userMessage);
+          byId.set(assistantMessage.id, assistantMessage);
+          return Array.from(byId.values());
+        });
         setQuota(updatedQuota);
         setConversations((prev) => {
           const filtered = prev.filter((c) => c.id !== updatedConversation.id);
           return [updatedConversation, ...filtered];
         });
-        setComposerText('');
+        if (clearComposerOnSuccess) {
+          setComposerText('');
+          hasVoiceDraftRef.current = false;
+        }
+
+        if (
+          shouldAutoSpeakTurnResponse({
+            origin: turnOrigin,
+            speakRepliesEnabled: speakRepliesRef.current,
+            assistantMessage,
+            activeConversationId: activeConversationIdRef.current,
+            alreadyAutoSpokenIds: autoSpokenMessageIdsRef.current,
+          })
+        ) {
+          autoSpokenMessageIdsRef.current.add(assistantMessage.id);
+          void playAssistantMessage(assistantMessage.id);
+        }
       } catch (error) {
         if (error instanceof ThinkApiError) {
           if (error.quota) {
@@ -539,22 +759,185 @@ export function ThinkPage({ onNavigate }: ThinkPageProps) {
             error instanceof Error ? error.message : 'Unable to reach THINK right now.'
           );
         }
-        setFailedPrompt(trimmed);
+        setFailedSubmission({
+          prompt: trimmed,
+          conversationId: targetConversationId ?? null,
+          clientRequestId,
+          origin: turnOrigin,
+        });
       } finally {
+        isSendingRef.current = false;
         setIsSending(false);
       }
     },
-    [draftContextSource, getAccessToken, isSending]
+    [draftContextSource, getAccessToken, playAssistantMessage, stopVoicePlayback]
+  );
+
+  const transcribeClip = useCallback(
+    async (clip: RecordedVoiceClip) => {
+      if (isTranscribingRef.current) {
+        return;
+      }
+
+      if (transcriptionSessionRef.current) {
+        transcriptionSessionRef.current.controller.abort();
+      }
+
+      const sessionId = transcriptionCounterRef.current + 1;
+      transcriptionCounterRef.current = sessionId;
+      const targetConversationId = activeConversationIdRef.current;
+      const controller = new AbortController();
+
+      transcriptionSessionRef.current = {
+        sessionId,
+        conversationId: targetConversationId,
+        controller,
+      };
+
+      isTranscribingRef.current = true;
+      setIsTranscribing(true);
+      setVoiceError(null);
+      setRetryableVoiceClip(clip);
+
+      const isCurrentSessionValid = () =>
+        isMountedRef.current &&
+        !controller.signal.aborted &&
+        transcriptionSessionRef.current?.sessionId === sessionId &&
+        activeConversationIdRef.current === targetConversationId;
+
+      try {
+        const token = await getAccessToken();
+        if (!token || !isCurrentSessionValid()) {
+          return;
+        }
+
+        const audioBase64 = await blobToBase64Audio(clip.blob);
+        if (!isCurrentSessionValid()) {
+          return;
+        }
+
+        const result = await transcribeThinkVoiceRequest(
+          token,
+          {
+            audioBase64,
+            mimeType: clip.mimeType,
+          },
+          { signal: controller.signal }
+        );
+
+        if (!isCurrentSessionValid()) {
+          return;
+        }
+
+        const cleanTranscript = result.transcript.trim();
+        if (!cleanTranscript) {
+          setRetryableVoiceClip(null);
+          setVoiceError('No intelligible speech was detected. Please try recording again.');
+          return;
+        }
+
+        setRetryableVoiceClip(null);
+        setVoiceError(null);
+
+        if (result.truncated) {
+          pushToast({
+            title: 'Transcript trimmed',
+            description: `Voice input was capped at ${MAX_PROMPT_LENGTH} characters.`,
+            variant: 'info',
+          });
+        }
+
+        const currentQuota = quotaRef.current;
+        const quotaBlocked = currentQuota !== null && currentQuota.remaining <= 0;
+        if (autoSendVoiceRef.current && !isSendingRef.current && !quotaBlocked) {
+          const hadTypedDraft = composerTextRef.current.trim().length > 0;
+          void submitPrompt(cleanTranscript, {
+            clearComposerOnSuccess: !hadTypedDraft,
+            origin: 'voice',
+          });
+          return;
+        }
+
+        hasVoiceDraftRef.current = true;
+        setComposerText((prev) => mergeTranscriptIntoComposer(prev, cleanTranscript));
+        requestAnimationFrame(() => {
+          composerInputRef.current?.focus();
+        });
+      } catch (error) {
+        if (!isCurrentSessionValid()) {
+          return;
+        }
+        if (error instanceof Error && error.name === 'AbortError') {
+          return;
+        }
+
+        if (error instanceof ThinkApiError) {
+          if (error.status === 400 || error.status === 413 || error.status === 422) {
+            setRetryableVoiceClip(null);
+          }
+          setVoiceError(error.message);
+        } else {
+          setVoiceError(
+            error instanceof Error
+              ? error.message
+              : 'Unable to transcribe your voice note. Your typed text is preserved.'
+          );
+        }
+      } finally {
+        if (transcriptionSessionRef.current?.sessionId === sessionId) {
+          transcriptionSessionRef.current = null;
+          isTranscribingRef.current = false;
+          if (isMountedRef.current) {
+            setIsTranscribing(false);
+          }
+        }
+      }
+    },
+    [getAccessToken, pushToast, submitPrompt]
+  );
+
+  transcribeClipRef.current = transcribeClip;
+
+  const isVoiceBusy =
+    recorder.status === 'requesting_permission' ||
+    recorder.status === 'recording' ||
+    isTranscribing;
+
+  const handleToggleVoiceRecording = useCallback(() => {
+    if (isSending || isTranscribing || (quota !== null && quota.remaining <= 0)) return;
+    if (recorder.status === 'recording') {
+      recorder.stopRecording();
+      return;
+    }
+    if (recorder.status === 'requesting_permission') {
+      recorder.cancelRecording();
+      return;
+    }
+    stopVoicePlayback();
+    setVoiceError(null);
+    setRetryableVoiceClip(null);
+    recorder.clearError();
+    void recorder.startRecording();
+  }, [isSending, isTranscribing, quota, recorder, stopVoicePlayback]);
+
+  const handleNavigateFromThink = useCallback(
+    (path: string) => {
+      resetVoiceInteraction();
+      onNavigate?.(path);
+    },
+    [onNavigate, resetVoiceInteraction]
   );
 
   const handleFormSubmit = (e: React.FormEvent) => {
     e.preventDefault();
+    if (isVoiceBusy) return;
     void submitPrompt(composerText);
   };
 
   const handleComposerKeyDown = (e: React.KeyboardEvent<HTMLTextAreaElement>) => {
     if (e.key === 'Enter' && !e.shiftKey) {
       e.preventDefault();
+      if (isVoiceBusy) return;
       void submitPrompt(composerText);
     }
   };
@@ -752,13 +1135,15 @@ export function ThinkPage({ onNavigate }: ThinkPageProps) {
                   actionErrors={actionErrors}
                   isLoadingMessages={isLoadingMessages}
                   isSending={isSending}
+                  voicePlayback={voicePlaybackControls}
                   onSelectStarterPrompt={(prompt) => {
+                    hasVoiceDraftRef.current = false;
                     setComposerText(prompt);
                     setSendError(null);
                   }}
                   onApproveAction={handleApproveAction}
                   onRejectAction={handleRejectAction}
-                  onNavigate={onNavigate}
+                  onNavigate={onNavigate ? handleNavigateFromThink : undefined}
                 />
                 <div ref={threadEndRef} />
               </div>
@@ -770,9 +1155,15 @@ export function ThinkPage({ onNavigate }: ThinkPageProps) {
                     title="THINK request failed"
                     description={sendError}
                     onRetry={
-                      failedPrompt && !isSending
+                      failedSubmission && !isSending
                         ? () => {
-                            void submitPrompt(failedPrompt);
+                            void submitPrompt(failedSubmission.prompt, {
+                              clientRequestId: failedSubmission.clientRequestId,
+                              conversationId: failedSubmission.conversationId,
+                              origin: failedSubmission.origin,
+                              clearComposerOnSuccess:
+                                composerTextRef.current.trim() === failedSubmission.prompt,
+                            });
                           }
                         : undefined
                     }
@@ -785,16 +1176,161 @@ export function ThinkPage({ onNavigate }: ThinkPageProps) {
                 onSubmit={handleFormSubmit}
                 className="border-t border-white/[0.08] bg-[#202020] p-3.5 sm:p-4"
               >
+                {/* Voice status / transcription / error strip */}
+                {(recorder.status === 'requesting_permission' ||
+                  recorder.status === 'recording' ||
+                  isTranscribing ||
+                  recorder.error ||
+                  voiceError) && (
+                  <div
+                    role="status"
+                    aria-live="polite"
+                    className="mb-3 rounded-xl border border-white/[0.08] bg-[#26262A] px-3 py-2 text-xs"
+                  >
+                    {recorder.status === 'requesting_permission' && (
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <div className="flex items-center gap-2 text-[#D4D4D8]">
+                          <Loader2 className="h-3.5 w-3.5 animate-spin text-[#8C82E8]" />
+                          <span>Waiting for microphone permission...</span>
+                        </div>
+                        <button
+                          type="button"
+                          onClick={recorder.cancelRecording}
+                          className="inline-flex items-center gap-1 rounded-md px-2 py-1 text-[11px] font-medium text-[#A3A3A8] hover:bg-white/[0.06] hover:text-[#F2F2F2] cursor-pointer"
+                        >
+                          <X className="h-3 w-3" />
+                          Cancel
+                        </button>
+                      </div>
+                    )}
+
+                    {recorder.status === 'recording' && (
+                      <div className="flex flex-wrap items-center justify-between gap-3">
+                        <div className="flex min-w-0 items-center gap-2.5">
+                          <span
+                            aria-hidden="true"
+                            className="h-2.5 w-2.5 shrink-0 rounded-full bg-[#E06C75] motion-safe:animate-pulse"
+                          />
+                          <span className="font-medium text-[#F2F2F2]">Recording</span>
+                          <span className="font-mono text-[11px] tabular-nums text-[#A3A3A8]">
+                            {formatRecordingDuration(recorder.elapsedSeconds)} /{' '}
+                            {formatRecordingDuration(recorder.maxDurationSeconds)}
+                          </span>
+                          {/* Subtle live audio level bar */}
+                          <div
+                            aria-hidden="true"
+                            className="h-1.5 w-20 overflow-hidden rounded-full bg-white/[0.08]"
+                          >
+                            <div
+                              className="h-full rounded-full bg-[#8C82E8] transition-[width] duration-75"
+                              style={{
+                                width: `${Math.max(8, Math.round(recorder.audioLevel * 100))}%`,
+                              }}
+                            />
+                          </div>
+                        </div>
+
+                        <div className="flex items-center gap-1.5">
+                          <Button
+                            type="button"
+                            variant="ghost"
+                            size="sm"
+                            onClick={recorder.cancelRecording}
+                            leadingIcon={<X className="h-3.5 w-3.5" />}
+                            className="h-7 px-2.5 text-[11px]"
+                          >
+                            Cancel
+                          </Button>
+                          <Button
+                            type="button"
+                            variant="coral"
+                            size="sm"
+                            onClick={recorder.stopRecording}
+                            leadingIcon={<Square className="h-3 w-3 fill-current" />}
+                            className="h-7 px-2.5 text-[11px]"
+                          >
+                            Stop &amp; transcribe
+                          </Button>
+                        </div>
+                      </div>
+                    )}
+
+                    {isTranscribing && (
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <div className="flex items-center gap-2 text-[#D4D4D8]">
+                          <Loader2 className="h-3.5 w-3.5 animate-spin text-[#8C82E8]" />
+                          <span>Transcribing voice note...</span>
+                        </div>
+                        <button
+                          type="button"
+                          onClick={cancelTranscriptionOnly}
+                          className="inline-flex items-center gap-1 rounded-md px-2 py-1 text-[11px] font-medium text-[#A3A3A8] hover:bg-white/[0.06] hover:text-[#F2F2F2] cursor-pointer"
+                        >
+                          <X className="h-3 w-3" />
+                          Cancel
+                        </button>
+                      </div>
+                    )}
+
+                    {!isTranscribing &&
+                      recorder.status !== 'recording' &&
+                      recorder.status !== 'requesting_permission' &&
+                      (voiceError || recorder.error) && (
+                        <div className="flex flex-wrap items-center justify-between gap-2 text-[#E59585]">
+                          <div className="flex min-w-0 items-center gap-2">
+                            <AlertCircle className="h-3.5 w-3.5 shrink-0" />
+                            <span className="leading-snug">
+                              {voiceError ?? recorder.error?.message}
+                            </span>
+                          </div>
+                          <div className="flex items-center gap-1.5 shrink-0">
+                            {retryableVoiceClip && (
+                              <Button
+                                type="button"
+                                variant="secondary"
+                                size="sm"
+                                onClick={() => void transcribeClip(retryableVoiceClip)}
+                                leadingIcon={<RotateCcw className="h-3 w-3" />}
+                                className="h-7 px-2.5 text-[11px]"
+                              >
+                                Retry
+                              </Button>
+                            )}
+                            <button
+                              type="button"
+                              aria-label="Dismiss voice notice"
+                              onClick={() => {
+                                setVoiceError(null);
+                                setRetryableVoiceClip(null);
+                                recorder.clearError();
+                              }}
+                              className="inline-flex items-center gap-1 rounded-md px-2 py-1 text-[11px] font-medium text-[#A3A3A8] hover:bg-white/[0.06] hover:text-[#F2F2F2] cursor-pointer"
+                            >
+                              Dismiss
+                            </button>
+                          </div>
+                        </div>
+                      )}
+                  </div>
+                )}
+
                 <div className="flex flex-col gap-2.5 sm:flex-row sm:items-end">
                   <div className="min-w-0 flex-1">
                     <label htmlFor="think-composer-input" className="sr-only">
                       Ask THINK
                     </label>
                     <textarea
+                      ref={composerInputRef}
                       id="think-composer-input"
                       rows={2}
                       value={composerText}
-                      onChange={(e) => setComposerText(e.target.value)}
+                      onChange={(e) => {
+                        const nextVal = e.target.value;
+                        if (nextVal.trim().length === 0) {
+                          hasVoiceDraftRef.current = false;
+                        }
+                        setComposerText(nextVal);
+                      }}
                       onKeyDown={handleComposerKeyDown}
                       maxLength={MAX_PROMPT_LENGTH}
                       disabled={isSending || isQuotaExhausted}
@@ -807,26 +1343,112 @@ export function ThinkPage({ onNavigate }: ThinkPageProps) {
                     />
                   </div>
 
-                  <div className="flex items-center justify-between gap-3 sm:flex-col sm:items-end">
-                    <span className="font-mono text-[11px] tabular-nums text-[#737378]">
+                  <div className="flex items-center justify-between gap-2 sm:flex-col sm:items-end">
+                    <span
+                      className={`font-mono text-[11px] tabular-nums ${
+                        trimmedLength > MAX_PROMPT_LENGTH ? 'text-[#E06C75]' : 'text-[#737378]'
+                      }`}
+                    >
                       {trimmedLength}/{MAX_PROMPT_LENGTH}
                     </span>
-                    <Button
-                      type="submit"
-                      size="md"
-                      variant="primary"
-                      disabled={
-                        isSending ||
-                        isQuotaExhausted ||
-                        trimmedLength === 0 ||
-                        trimmedLength > MAX_PROMPT_LENGTH
-                      }
-                      leadingIcon={<Send className="h-3.5 w-3.5" />}
-                      className="bg-[#8C82E8] text-[#151515] hover:bg-[#9D94EE]"
-                    >
-                      {isSending ? 'Thinking...' : 'Send'}
-                    </Button>
+                    <div className="flex items-center gap-2">
+                      <Button
+                        type="button"
+                        size="md"
+                        variant={recorder.status === 'recording' ? 'danger' : 'secondary'}
+                        disabled={
+                          !recorder.isSupported ||
+                          isSending ||
+                          isTranscribing ||
+                          isQuotaExhausted
+                        }
+                        onClick={handleToggleVoiceRecording}
+                        aria-label={
+                          !recorder.isSupported
+                            ? 'Voice input unavailable in this browser'
+                            : recorder.status === 'recording'
+                              ? 'Stop recording voice prompt'
+                              : recorder.status === 'requesting_permission'
+                                ? 'Cancel microphone request'
+                                : 'Record voice prompt'
+                        }
+                        title={
+                          !recorder.isSupported
+                            ? 'Voice recording requires a browser with microphone capture support'
+                            : recorder.status === 'recording'
+                              ? 'Stop recording & transcribe'
+                              : 'Speak to THINK (editable transcript preview)'
+                        }
+                        leadingIcon={
+                          recorder.status === 'recording' ? (
+                            <Square className="h-3.5 w-3.5 fill-current" />
+                          ) : (
+                            <Mic className="h-3.5 w-3.5 text-[#8C82E8]" />
+                          )
+                        }
+                        className="px-3"
+                      >
+                        <span className="sr-only sm:not-sr-only">
+                          {recorder.status === 'recording' ? 'Stop' : 'Voice'}
+                        </span>
+                      </Button>
+                      <Button
+                        type="submit"
+                        size="md"
+                        variant="primary"
+                        disabled={
+                          isSending ||
+                          isVoiceBusy ||
+                          isQuotaExhausted ||
+                          trimmedLength === 0 ||
+                          trimmedLength > MAX_PROMPT_LENGTH
+                        }
+                        leadingIcon={<Send className="h-3.5 w-3.5" />}
+                        className="bg-[#8C82E8] text-[#151515] hover:bg-[#9D94EE]"
+                      >
+                        {isSending ? 'Thinking...' : 'Send'}
+                      </Button>
+                    </div>
                   </div>
+                </div>
+
+                {/* Subtle composer footer: Voice preferences (both OFF by default) */}
+                <div className="mt-2.5 flex flex-wrap items-center justify-between gap-2 text-[11px] text-[#737378]">
+                  <div className="flex flex-wrap items-center gap-4">
+                    <label className="inline-flex items-center gap-2 cursor-pointer select-none hover:text-[#A3A3A8]">
+                      <input
+                        type="checkbox"
+                        checked={autoSendVoice}
+                        onChange={(e) => setAutoSendVoice(e.target.checked)}
+                        disabled={!recorder.isSupported || isQuotaExhausted}
+                        className="h-3.5 w-3.5 rounded border-white/20 bg-[#292929] accent-[#8C82E8] cursor-pointer disabled:opacity-50"
+                      />
+                      <span>Auto-send voice</span>
+                    </label>
+                    <label
+                      title="Automatically speak replies for voice-originated prompts"
+                      className="inline-flex items-center gap-2 cursor-pointer select-none hover:text-[#A3A3A8]"
+                    >
+                      <input
+                        type="checkbox"
+                        checked={speakReplies}
+                        onChange={(e) => setSpeakReplies(e.target.checked)}
+                        disabled={!isVoicePlaybackSupported}
+                        aria-label="Speak replies to voice prompts"
+                        className="h-3.5 w-3.5 rounded border-white/20 bg-[#292929] accent-[#8C82E8] cursor-pointer disabled:opacity-50"
+                      />
+                      <span>Speak replies</span>
+                    </label>
+                  </div>
+                  <span>
+                    {!recorder.isSupported
+                      ? 'Voice input unavailable in this browser'
+                      : speakReplies
+                        ? 'Replies to voice prompts speak automatically'
+                        : autoSendVoice
+                          ? 'Transcribed speech will send automatically'
+                          : 'Transcript loads into input for review before sending'}
+                  </span>
                 </div>
               </form>
             </div>

@@ -25,13 +25,25 @@ const recentRequestTimestamps = new Map<number, number[]>();
 
 export class ThinkRateLimitError extends Error {
   status: number;
-  code: 'THINK_CONCURRENT_REQUEST' | 'THINK_BURST_LIMIT' | 'THINK_DAILY_QUOTA_EXCEEDED';
+  code:
+    | 'THINK_CONCURRENT_REQUEST'
+    | 'THINK_BURST_LIMIT'
+    | 'THINK_DAILY_QUOTA_EXCEEDED'
+    | 'THINK_VOICE_CONCURRENT_REQUEST'
+    | 'THINK_VOICE_BURST_LIMIT'
+    | 'THINK_VOICE_DAILY_LIMIT';
   retryAfterSeconds: number;
   quota?: ThinkQuotaStatus;
 
   constructor(params: {
     message: string;
-    code: 'THINK_CONCURRENT_REQUEST' | 'THINK_BURST_LIMIT' | 'THINK_DAILY_QUOTA_EXCEEDED';
+    code:
+      | 'THINK_CONCURRENT_REQUEST'
+      | 'THINK_BURST_LIMIT'
+      | 'THINK_DAILY_QUOTA_EXCEEDED'
+      | 'THINK_VOICE_CONCURRENT_REQUEST'
+      | 'THINK_VOICE_BURST_LIMIT'
+      | 'THINK_VOICE_DAILY_LIMIT';
     retryAfterSeconds: number;
     quota?: ThinkQuotaStatus;
   }) {
@@ -94,6 +106,98 @@ export function acquireUserBurstGuard(userId: number): () => void {
 
   return () => {
     inFlightUsers.delete(userId);
+  };
+}
+
+export type ThinkVoiceOperation = 'transcribe' | 'speak';
+
+const DEFAULT_DAILY_VOICE_LIMIT = 120;
+const MAX_CONFIGURED_DAILY_VOICE_LIMIT = 1000;
+const VOICE_BURST_WINDOW_MS = 60_000;
+const VOICE_BURST_MAX_REQUESTS = 15;
+const VOICE_MIN_COOLDOWN_MS = 800;
+
+const inFlightVoiceOps = new Set<string>();
+const recentVoiceTimestamps = new Map<number, number[]>();
+
+export function getConfiguredDailyVoiceLimit(): number {
+  const raw = process.env.THINK_DAILY_VOICE_LIMIT?.trim();
+  if (!raw) return DEFAULT_DAILY_VOICE_LIMIT;
+  const parsed = Number(raw);
+  if (!Number.isInteger(parsed) || parsed < 1) {
+    return DEFAULT_DAILY_VOICE_LIMIT;
+  }
+  return Math.min(parsed, MAX_CONFIGURED_DAILY_VOICE_LIMIT);
+}
+
+/**
+ * Lightweight single-process burst & rolling 24h voice rate limiter.
+ * Separate from PostgreSQL's 40/day message quota so failed transcriptions or
+ * audio replays do not consume the user's daily THINK conversation quota.
+ */
+export function acquireUserVoiceBurstGuard(
+  userId: number,
+  operation: ThinkVoiceOperation
+): () => void {
+  const lockKey = `${userId}:${operation}`;
+  if (inFlightVoiceOps.has(lockKey)) {
+    throw new ThinkRateLimitError({
+      message:
+        operation === 'transcribe'
+          ? 'THINK is already transcribing your previous recording. Please wait a moment.'
+          : 'THINK is already generating audio for your previous request. Please wait a moment.',
+      code: 'THINK_VOICE_CONCURRENT_REQUEST',
+      retryAfterSeconds: 2,
+    });
+  }
+
+  const now = Date.now();
+  const dailyWindowMs = QUOTA_WINDOW_HOURS * 60 * 60 * 1000;
+  const dailyTimestamps = (recentVoiceTimestamps.get(userId) ?? []).filter(
+    (ts) => now - ts < dailyWindowMs
+  );
+
+  const dailyLimit = getConfiguredDailyVoiceLimit();
+  if (dailyTimestamps.length >= dailyLimit) {
+    const oldest = dailyTimestamps[0];
+    const waitSeconds = Math.max(60, Math.ceil((dailyWindowMs - (now - oldest)) / 1000));
+    throw new ThinkRateLimitError({
+      message: `Daily THINK voice request limit reached (${dailyLimit} in 24 hours). You can continue using text anytime.`,
+      code: 'THINK_VOICE_DAILY_LIMIT',
+      retryAfterSeconds: waitSeconds,
+    });
+  }
+
+  const recentMinute = dailyTimestamps.filter((ts) => now - ts < VOICE_BURST_WINDOW_MS);
+  const latest = recentMinute[recentMinute.length - 1];
+  if (latest !== undefined && now - latest < VOICE_MIN_COOLDOWN_MS) {
+    const waitSeconds = Math.max(1, Math.ceil((VOICE_MIN_COOLDOWN_MS - (now - latest)) / 1000));
+    throw new ThinkRateLimitError({
+      message: `Please wait ${waitSeconds}s before making another voice request.`,
+      code: 'THINK_VOICE_BURST_LIMIT',
+      retryAfterSeconds: waitSeconds,
+    });
+  }
+
+  if (recentMinute.length >= VOICE_BURST_MAX_REQUESTS) {
+    const oldest = recentMinute[0];
+    const waitSeconds = Math.max(
+      1,
+      Math.ceil((VOICE_BURST_WINDOW_MS - (now - oldest)) / 1000)
+    );
+    throw new ThinkRateLimitError({
+      message: `Too many voice requests in a short window. Try again in ${waitSeconds}s.`,
+      code: 'THINK_VOICE_BURST_LIMIT',
+      retryAfterSeconds: waitSeconds,
+    });
+  }
+
+  dailyTimestamps.push(now);
+  recentVoiceTimestamps.set(userId, dailyTimestamps);
+  inFlightVoiceOps.add(lockKey);
+
+  return () => {
+    inFlightVoiceOps.delete(lockKey);
   };
 }
 

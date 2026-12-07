@@ -1,10 +1,12 @@
-import { Router } from 'express';
+import express, { Router } from 'express';
 import type { Response } from 'express';
 import {
   createUserThinkConversation,
   deleteUserThinkConversation,
+  findPersistedTurnByClientRequestId,
   getBoundedConversationHistoryForGemini,
   getLatestAssistantPreviousTurnMeta,
+  getOwnedAssistantThinkMessage,
   getOwnedThinkConversation,
   getUserThinkConversationDetail,
   listUserThinkConversations,
@@ -29,10 +31,19 @@ import {
 import { verifyAndCanonicalizeGrounding } from '../lib/thinkContext/verifyGrounding.ts';
 import {
   acquireUserBurstGuard,
+  acquireUserVoiceBurstGuard,
   assertUserDailyQuotaAvailable,
   getUserDailyQuotaStatus,
   ThinkRateLimitError,
 } from '../lib/thinkRateLimit.ts';
+import {
+  formatReplyForSpeech,
+  synthesizeThinkSpeech,
+  transcribeThinkAudio,
+  type ThinkPrebuiltVoiceName,
+  type ThinkSynthesizeOverride,
+  type ThinkTranscribeOverride,
+} from '../lib/thinkVoice.ts';
 import { requireAuth } from '../middleware/auth.ts';
 import type { AuthRequest } from '../middleware/auth.ts';
 import { formatZodError } from '../validators/taskValidator.ts';
@@ -43,10 +54,13 @@ import {
   createConversationSchema,
   normalizeAndFilterGeminiProposedActions,
   sendThinkMessageSchema,
+  speakThinkMessageSchema,
+  transcribeVoiceSchema,
   updateConversationContextSchema,
 } from '../validators/thinkValidator.ts';
 
 const router = Router();
+const voiceTranscribeJsonParser = express.json({ limit: '6mb' });
 
 router.use(requireAuth);
 
@@ -190,6 +204,7 @@ export async function executeThinkMessageTurn(params: {
   rawUserTimeZone: string | null | undefined;
   conversationId: number;
   userMessage: string;
+  clientRequestId?: string;
   generateContentFn?: ThinkGenerateContentOverride;
   contextLoaders?: AssembleThinkContextLoaders;
 }) {
@@ -203,6 +218,18 @@ export async function executeThinkMessageTurn(params: {
     }
 
     releaseGuard = acquireUserBurstGuard(params.userId);
+
+    if (params.clientRequestId) {
+      const existingTurn = await findPersistedTurnByClientRequestId({
+        userId: params.userId,
+        conversationId: params.conversationId,
+        clientRequestId: params.clientRequestId,
+      });
+      if (existingTurn) {
+        return { ...existingTurn, idempotentReplay: true };
+      }
+    }
+
     await assertUserDailyQuotaAvailable(params.userId);
 
     const [history, previousTurnMeta, targetRefs] = await Promise.all([
@@ -262,9 +289,10 @@ export async function executeThinkMessageTurn(params: {
       model: generated.model,
       suggestedTitle: generated.parsed.suggestedTitle,
       proposedActions: validProposals,
+      clientRequestId: params.clientRequestId,
     });
 
-    return persisted;
+    return persisted ? { ...persisted, idempotentReplay: false } : null;
   } finally {
     releaseGuard?.();
   }
@@ -294,6 +322,7 @@ router.post('/conversations/:id/messages', async (req: AuthRequest, res: Respons
       rawUserTimeZone: req.dbUser.timezone,
       conversationId: parsedId.data,
       userMessage: parsedBody.data.content,
+      clientRequestId: parsedBody.data.clientRequestId,
     });
 
     if (!persisted) {
@@ -301,7 +330,8 @@ router.post('/conversations/:id/messages', async (req: AuthRequest, res: Respons
       return;
     }
 
-    res.status(201).json(persisted);
+    const { idempotentReplay, ...payload } = persisted;
+    res.status(idempotentReplay ? 200 : 201).json(payload);
   } catch (error) {
     if (error instanceof ThinkRateLimitError) {
       res.setHeader('Retry-After', String(error.retryAfterSeconds));
@@ -315,7 +345,13 @@ router.post('/conversations/:id/messages', async (req: AuthRequest, res: Respons
     }
 
     if (error instanceof GeminiApiError) {
-      res.status(error.status).json({
+      // AI Studio's nginx proxy intercepts 502/503/504 and replaces JSON with 200 warmup.html.
+      // Map those upstream codes to 500 on this route so the frontend receives the real error JSON.
+      const safeHttpStatus =
+        error.status === 502 || error.status === 503 || error.status === 504
+          ? 500
+          : error.status;
+      res.status(safeHttpStatus).json({
         error: error.message,
         code: error.code,
       });
@@ -399,6 +435,232 @@ router.post('/actions/:actionId/reject', async (req: AuthRequest, res: Response)
 
     console.error('Unexpected THINK action rejection error:', error);
     res.status(500).json({ error: 'Unable to reject this action right now.' });
+  }
+});
+
+export async function executeThinkVoiceTranscribe(params: {
+  userId: number;
+  audioBase64: string;
+  mimeType: string;
+  abortSignal?: AbortSignal;
+  transcribeFn?: ThinkTranscribeOverride;
+}) {
+  const releaseVoiceGuard = acquireUserVoiceBurstGuard(params.userId, 'transcribe');
+  try {
+    return await transcribeThinkAudio({
+      audioBase64: params.audioBase64,
+      mimeType: params.mimeType,
+      abortSignal: params.abortSignal,
+      transcribeFn: params.transcribeFn,
+    });
+  } finally {
+    releaseVoiceGuard();
+  }
+}
+
+export async function executeThinkVoiceSpeak(params: {
+  userId: number;
+  messageId: number;
+  voiceName?: ThinkPrebuiltVoiceName;
+  abortSignal?: AbortSignal;
+  loadMessageFn?: (
+    userId: number,
+    messageId: number
+  ) => Promise<{ id: number; conversationId: number; content: string } | null>;
+  synthesizeFn?: ThinkSynthesizeOverride;
+}) {
+  const loadMessage = params.loadMessageFn ?? getOwnedAssistantThinkMessage;
+  const ownedMessage = await loadMessage(params.userId, params.messageId);
+  if (!ownedMessage) {
+    return null;
+  }
+
+  const formatted = formatReplyForSpeech(ownedMessage.content);
+  if (!formatted.text) {
+    throw new GeminiApiError(
+      'This message does not contain speakable text.',
+      422,
+      'THINK_EMPTY_SPEECH_TEXT'
+    );
+  }
+
+  const releaseVoiceGuard = acquireUserVoiceBurstGuard(params.userId, 'speak');
+  try {
+    const synthesized = await synthesizeThinkSpeech({
+      text: formatted.text,
+      voiceName: params.voiceName,
+      abortSignal: params.abortSignal,
+      synthesizeFn: params.synthesizeFn,
+    });
+
+    return {
+      ...synthesized,
+      truncated: formatted.truncated,
+    };
+  } finally {
+    releaseVoiceGuard();
+  }
+}
+
+router.post(
+  '/voice/transcribe',
+  voiceTranscribeJsonParser,
+  async (req: AuthRequest, res: Response) => {
+    if (!req.dbUser) {
+      res.status(401).json({ error: 'Unauthorized' });
+      return;
+    }
+
+    const parsedBody = transcribeVoiceSchema.safeParse(req.body ?? {});
+    if (!parsedBody.success) {
+      res.status(400).json(formatZodError(parsedBody.error));
+      return;
+    }
+
+    const abortController = new AbortController();
+    const handleClose = () => {
+      if (!res.writableEnded) {
+        abortController.abort();
+      }
+    };
+    res.on('close', handleClose);
+
+    try {
+      const result = await executeThinkVoiceTranscribe({
+        userId: req.dbUser.id,
+        audioBase64: parsedBody.data.audioBase64,
+        mimeType: parsedBody.data.mimeType,
+        abortSignal: abortController.signal,
+      });
+
+      if (abortController.signal.aborted || res.writableEnded) {
+        return;
+      }
+
+      if (!result.transcript) {
+        res.status(422).json({
+          error: 'No intelligible speech was detected in the recording. Please try speaking again.',
+          code: 'THINK_EMPTY_TRANSCRIPT',
+        });
+        return;
+      }
+
+      res.json({
+        transcript: result.transcript,
+        truncated: result.truncated,
+        model: result.model,
+      });
+    } catch (error) {
+      if (abortController.signal.aborted || res.writableEnded) {
+        return;
+      }
+
+      if (error instanceof ThinkRateLimitError) {
+        res.setHeader('Retry-After', String(error.retryAfterSeconds));
+        res.status(429).json({
+          error: error.message,
+          code: error.code,
+          retryAfterSeconds: error.retryAfterSeconds,
+        });
+        return;
+      }
+
+      if (error instanceof GeminiApiError) {
+        // AI Studio's nginx proxy intercepts 502/503/504 and replaces JSON with 200 warmup.html.
+        // Map those upstream codes to 500 on this route so the frontend receives the real error JSON.
+        const safeHttpStatus =
+          error.status === 502 || error.status === 503 || error.status === 504
+            ? 500
+            : error.status;
+        res.status(safeHttpStatus).json({
+          error: error.message,
+          code: error.code,
+        });
+        return;
+      }
+
+      console.error('Unexpected THINK voice transcription failure:', error);
+      res.status(500).json({ error: 'Unable to transcribe your voice recording right now.' });
+    } finally {
+      res.off('close', handleClose);
+    }
+  }
+);
+
+router.post('/voice/speak', async (req: AuthRequest, res: Response) => {
+  if (!req.dbUser) {
+    res.status(401).json({ error: 'Unauthorized' });
+    return;
+  }
+
+  const parsedBody = speakThinkMessageSchema.safeParse(req.body ?? {});
+  if (!parsedBody.success) {
+    res.status(400).json(formatZodError(parsedBody.error));
+    return;
+  }
+
+  const abortController = new AbortController();
+  const handleClose = () => {
+    if (!res.writableEnded) {
+      abortController.abort();
+    }
+  };
+  res.on('close', handleClose);
+
+  try {
+    const result = await executeThinkVoiceSpeak({
+      userId: req.dbUser.id,
+      messageId: parsedBody.data.messageId,
+      voiceName: parsedBody.data.voiceName,
+      abortSignal: abortController.signal,
+    });
+
+    if (abortController.signal.aborted || res.writableEnded) {
+      return;
+    }
+
+    if (!result) {
+      res.status(404).json({ error: 'Assistant message not found' });
+      return;
+    }
+
+    res.setHeader('Content-Type', result.mimeType);
+    res.setHeader('Cache-Control', 'private, no-store');
+    res.setHeader('X-Think-Voice-Model', result.model);
+    res.setHeader('X-Think-Speech-Truncated', result.truncated ? 'true' : 'false');
+    res.status(200).send(result.audioBuffer);
+  } catch (error) {
+    if (abortController.signal.aborted || res.writableEnded) {
+      return;
+    }
+
+    if (error instanceof ThinkRateLimitError) {
+      res.setHeader('Retry-After', String(error.retryAfterSeconds));
+      res.status(429).json({
+        error: error.message,
+        code: error.code,
+        retryAfterSeconds: error.retryAfterSeconds,
+      });
+      return;
+    }
+
+    if (error instanceof GeminiApiError) {
+      // AI Studio's nginx proxy intercepts 502/503/504 and replaces JSON with 200 warmup.html.
+      const safeHttpStatus =
+        error.status === 502 || error.status === 503 || error.status === 504
+          ? 500
+          : error.status;
+      res.status(safeHttpStatus).json({
+        error: error.message,
+        code: error.code,
+      });
+      return;
+    }
+
+    console.error('Unexpected THINK speech synthesis failure:', error);
+    res.status(500).json({ error: 'Unable to generate spoken audio for this reply right now.' });
+  } finally {
+    res.off('close', handleClose);
   }
 });
 

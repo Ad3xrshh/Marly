@@ -7,7 +7,10 @@ import {
   ChevronUp,
   Compass,
   Info,
+  Loader2,
   Sparkles,
+  Square,
+  Volume2,
 } from 'lucide-react';
 import { Skeleton } from '../../../components/ui';
 import type {
@@ -24,8 +27,23 @@ import {
   sanitizeThinkEvidence,
   sanitizeThinkReferences,
 } from '../utils/groundingUi';
+import {
+  isAssistantMessageEligibleForSpeech,
+  type VoicePlayerErrorInfo,
+  type VoicePlayerStatus,
+} from '../utils/voicePlayback';
 import { ActionProposalCard } from './ActionProposalCard';
 import type { ThinkEntityOptions } from './PlanActionEditor';
+
+export interface MessageVoicePlaybackControls {
+  isSupported: boolean;
+  status: VoicePlayerStatus;
+  activeMessageId: number | null;
+  error: VoicePlayerErrorInfo | null;
+  onPlayMessage: (messageId: number) => void;
+  onStopPlayback: () => void;
+  onDismissError: () => void;
+}
 
 interface MessageListProps {
   messages: ThinkMessageDTO[];
@@ -35,6 +53,7 @@ interface MessageListProps {
   actionErrors: Record<number, string | null>;
   isLoadingMessages: boolean;
   isSending: boolean;
+  voicePlayback?: MessageVoicePlaybackControls;
   onSelectStarterPrompt: (prompt: string) => void;
   onApproveAction: (actionId: number, editedPayload?: Record<string, unknown>) => Promise<void>;
   onRejectAction: (actionId: number) => Promise<void>;
@@ -367,6 +386,7 @@ export function MessageList({
   actionErrors,
   isLoadingMessages,
   isSending,
+  voicePlayback,
   onSelectStarterPrompt,
   onApproveAction,
   onRejectAction,
@@ -440,19 +460,86 @@ export function MessageList({
           : [];
         const actions = msg.actions ?? [];
 
+        const isSpeechEligible =
+          Boolean(voicePlayback?.isSupported) && isAssistantMessageEligibleForSpeech(msg);
+        const isPlaybackTarget = voicePlayback?.activeMessageId === msg.id;
+        const isSpeechLoading = isPlaybackTarget && voicePlayback?.status === 'loading';
+        const isSpeechPlaying = isPlaybackTarget && voicePlayback?.status === 'playing';
+        const speechError =
+          isPlaybackTarget && voicePlayback?.status === 'error' ? voicePlayback.error : null;
+
         return (
           <div key={msg.id} className="flex flex-col items-start gap-3">
             <div className="w-full max-w-[92%] rounded-2xl rounded-bl-sm border border-white/[0.08] bg-[#252528] px-4 py-4 sm:max-w-[84%] sm:px-5">
-              <div className="mb-2.5 flex items-center gap-2 text-[11px] font-medium text-[#8C82E8]">
-                <Sparkles className="h-3.5 w-3.5" />
-                <span>THINK</span>
-                <span className="text-[#737378]" aria-hidden="true">
-                  ·
-                </span>
-                <span className="font-mono tabular-nums text-[#737378]">
-                  {formatMessageTime(msg.createdAt)}
-                </span>
+              <div className="mb-2.5 flex items-center justify-between gap-2">
+                <div className="flex items-center gap-2 text-[11px] font-medium text-[#8C82E8]">
+                  <Sparkles className="h-3.5 w-3.5" />
+                  <span>THINK</span>
+                  <span className="text-[#737378]" aria-hidden="true">
+                    ·
+                  </span>
+                  <span className="font-mono tabular-nums text-[#737378]">
+                    {formatMessageTime(msg.createdAt)}
+                  </span>
+                </div>
+
+                {isSpeechEligible && voicePlayback && (
+                  <div className="shrink-0">
+                    {isSpeechLoading ? (
+                      <button
+                        type="button"
+                        disabled
+                        aria-busy="true"
+                        aria-label="Generating spoken audio for this reply"
+                        className="inline-flex items-center gap-1.5 rounded-lg border border-white/[0.08] bg-[#1D1D20] px-2.5 py-1 text-[11px] font-medium text-[#A3A3A8] opacity-90 cursor-wait"
+                      >
+                        <Loader2 className="h-3 w-3 animate-spin text-[#8C82E8]" />
+                        <span>Preparing...</span>
+                      </button>
+                    ) : isSpeechPlaying ? (
+                      <button
+                        type="button"
+                        onClick={voicePlayback.onStopPlayback}
+                        aria-label="Stop spoken reply"
+                        className="inline-flex items-center gap-1.5 rounded-lg border border-[#8C82E8]/45 bg-[#8C82E8]/14 px-2.5 py-1 text-[11px] font-medium text-[#F2F2F2] transition-colors hover:bg-[#8C82E8]/22 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#8C82E8] cursor-pointer"
+                      >
+                        <Square className="h-3 w-3 fill-current text-[#8C82E8]" />
+                        <span>Stop</span>
+                      </button>
+                    ) : (
+                      <button
+                        type="button"
+                        onClick={() => voicePlayback.onPlayMessage(msg.id)}
+                        aria-label="Listen to THINK reply"
+                        className="inline-flex items-center gap-1.5 rounded-lg border border-white/[0.08] bg-[#1D1D20] px-2.5 py-1 text-[11px] font-medium text-[#D6D6DC] transition-colors hover:border-[#8C82E8]/45 hover:text-[#F2F2F2] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#8C82E8] cursor-pointer"
+                      >
+                        <Volume2 className="h-3 w-3 text-[#8C82E8]" />
+                        <span>Listen</span>
+                      </button>
+                    )}
+                  </div>
+                )}
               </div>
+
+              {speechError && voicePlayback && (
+                <div
+                  role="status"
+                  aria-live="polite"
+                  className="mb-3 flex flex-wrap items-center justify-between gap-2 rounded-lg border border-[#E06C75]/25 bg-[#E06C75]/[0.07] px-2.5 py-1.5 text-[11px] text-[#E59585]"
+                >
+                  <div className="flex min-w-0 items-center gap-1.5">
+                    <AlertCircle className="h-3.5 w-3.5 shrink-0" />
+                    <span>{speechError.message}</span>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={voicePlayback.onDismissError}
+                    className="rounded px-1.5 py-0.5 text-[11px] font-medium text-[#A3A3A8] hover:bg-white/[0.06] hover:text-[#F2F2F2] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#8C82E8] cursor-pointer"
+                  >
+                    Dismiss
+                  </button>
+                </div>
+              )}
 
               <FormattedReplyBody content={msg.content} />
 

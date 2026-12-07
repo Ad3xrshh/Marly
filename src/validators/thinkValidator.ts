@@ -85,11 +85,112 @@ export const sendThinkMessageSchema = z.object({
       MAX_THINK_USER_MESSAGE_LENGTH,
       `Message must be ${MAX_THINK_USER_MESSAGE_LENGTH} characters or fewer`
     ),
+  clientRequestId: z
+    .string()
+    .trim()
+    .min(8)
+    .max(100)
+    .regex(/^[A-Za-z0-9_-]+$/, 'Invalid request identifier')
+    .optional(),
 });
 
 export const approveThinkActionSchema = z.object({
   editedPayload: z.record(z.string(), z.unknown()).optional(),
 });
+
+export const THINK_ALLOWED_VOICE_MIME_TYPES = [
+  'audio/webm',
+  'audio/mp4',
+  'audio/ogg',
+  'audio/wav',
+  'audio/mpeg',
+] as const;
+
+export type ThinkAllowedVoiceMimeType = (typeof THINK_ALLOWED_VOICE_MIME_TYPES)[number];
+
+export const THINK_VOICE_NAMES = ['Puck', 'Charon', 'Kore', 'Fenrir', 'Zephyr'] as const;
+
+export const MIN_THINK_VOICE_AUDIO_BYTES = 64;
+export const MAX_THINK_VOICE_AUDIO_BYTES = 4 * 1024 * 1024; // 4 MB decoded binary audio
+export const MAX_THINK_VOICE_BASE64_LENGTH =
+  Math.ceil((MAX_THINK_VOICE_AUDIO_BYTES * 4) / 3) + 16;
+
+const VOICE_MIME_ALIAS_MAP: Record<string, ThinkAllowedVoiceMimeType> = {
+  'audio/webm': 'audio/webm',
+  'audio/mp4': 'audio/mp4',
+  'audio/m4a': 'audio/mp4',
+  'audio/x-m4a': 'audio/mp4',
+  'audio/ogg': 'audio/ogg',
+  'audio/wav': 'audio/wav',
+  'audio/wave': 'audio/wav',
+  'audio/x-wav': 'audio/wav',
+  'audio/mpeg': 'audio/mpeg',
+  'audio/mp3': 'audio/mpeg',
+};
+
+export function normalizeVoiceAudioMimeType(
+  rawMimeType: string
+): ThinkAllowedVoiceMimeType | null {
+  const baseMime = rawMimeType.split(';', 1)[0]?.trim().toLowerCase() ?? '';
+  return VOICE_MIME_ALIAS_MAP[baseMime] ?? null;
+}
+
+const BASE64_PATTERN = /^[A-Za-z0-9+/]+={0,2}$/;
+
+export const transcribeVoiceSchema = z.object({
+  audioBase64: z
+    .string()
+    .trim()
+    .min(1, 'Recorded audio is empty.')
+    .max(
+      MAX_THINK_VOICE_BASE64_LENGTH,
+      'Audio recording is too large. Please keep voice messages under 4 MB.'
+    )
+    .refine(
+      (val) => !val.startsWith('data:'),
+      'Provide raw base64 audio bytes without a data URL prefix.'
+    )
+    .refine(
+      (val) => val.length % 4 === 0 && BASE64_PATTERN.test(val),
+      'Audio payload must be valid base64 data.'
+    )
+    .refine((val) => {
+      const byteLength = Buffer.from(val, 'base64').length;
+      return byteLength >= MIN_THINK_VOICE_AUDIO_BYTES;
+    }, 'Audio recording is too short. Please hold to speak a little longer.')
+    .refine((val) => {
+      const byteLength = Buffer.from(val, 'base64').length;
+      return byteLength <= MAX_THINK_VOICE_AUDIO_BYTES;
+    }, 'Audio recording exceeds the 4 MB decoded size limit.'),
+  mimeType: z
+    .string()
+    .trim()
+    .min(1, 'Audio MIME type is required.')
+    .max(120, 'Audio MIME type is too long.')
+    .transform((raw, ctx) => {
+      const normalized = normalizeVoiceAudioMimeType(raw);
+      if (!normalized) {
+        ctx.addIssue({
+          code: 'custom',
+          message:
+            'Unsupported audio format. Supported formats: audio/webm, audio/mp4, audio/ogg, audio/wav, and audio/mpeg.',
+        });
+        return z.NEVER;
+      }
+      return normalized;
+    }),
+});
+
+export const speakThinkMessageSchema = z.object({
+  messageId: z.coerce
+    .number()
+    .int('Message ID must be a whole number')
+    .positive('Message ID must be a positive integer'),
+  voiceName: z.enum(THINK_VOICE_NAMES).optional().default('Kore'),
+});
+
+export type TranscribeVoiceInputValidated = z.infer<typeof transcribeVoiceSchema>;
+export type SpeakThinkMessageInputValidated = z.infer<typeof speakThinkMessageSchema>;
 
 const rawCandidateActionSchema = z
   .object({

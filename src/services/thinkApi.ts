@@ -5,9 +5,18 @@ import type {
   ThinkContextSource,
   ThinkConversationDetail,
   ThinkConversationSummary,
+  ThinkPrebuiltVoiceName,
   ThinkQuotaStatus,
   ThinkSendMessageResult,
+  ThinkSpeechAudioResult,
+  ThinkTranscribeVoiceResult,
 } from '../types/think';
+import {
+  estimateDecodedBase64Bytes,
+  normalizeVoiceMimeType,
+  VOICE_MAX_AUDIO_BYTES,
+  VOICE_MIN_AUDIO_BYTES,
+} from '../features/think/utils/voiceRecording';
 
 export class ThinkApiError extends Error {
   status: number;
@@ -61,7 +70,22 @@ async function requestJson<T>(url: string, token: string, init?: RequestInit): P
     headers,
   });
 
-  const payload = await response.json().catch(() => null);
+  const contentType = response.headers?.get?.('content-type')?.toLowerCase() ?? '';
+  let payload: unknown = null;
+  let rawText = '';
+
+  if (typeof response.text === 'function') {
+    rawText = await response.text().catch(() => '');
+    if (rawText.trim().length > 0) {
+      try {
+        payload = JSON.parse(rawText);
+      } catch {
+        payload = null;
+      }
+    }
+  } else if (typeof response.json === 'function') {
+    payload = await response.json().catch(() => null);
+  }
 
   if (!response.ok) {
     const errObj = isPlainObject(payload) ? payload : null;
@@ -91,6 +115,18 @@ async function requestJson<T>(url: string, token: string, init?: RequestInit): P
   }
 
   if (!isPlainObject(payload)) {
+    const trimmedText = rawText.trimStart();
+    if (contentType.includes('text/html') || trimmedText.startsWith('<')) {
+      const isWarmupPage =
+        rawText.includes('warmup_start_time') || rawText.includes('Starting Server');
+      throw new ThinkApiError({
+        message: isWarmupPage
+          ? 'THINK was temporarily unavailable or restarting while processing your request. Please retry.'
+          : 'THINK received an unexpected HTML response instead of API data. Please retry.',
+        status: 502,
+        code: 'UNEXPECTED_HTML_RESPONSE',
+      });
+    }
     throw createInvalidResponseError(response.status);
   }
 
@@ -185,14 +221,19 @@ export async function deleteThinkConversationRequest(
 export async function sendThinkMessageRequest(
   token: string,
   conversationId: number,
-  content: string
+  content: string,
+  options?: { clientRequestId?: string }
 ): Promise<ThinkSendMessageResult> {
   const data = await requestJson<ThinkSendMessageResult>(
     `/api/think/conversations/${conversationId}/messages`,
     token,
     {
       method: 'POST',
-      body: JSON.stringify({ content }),
+      body: JSON.stringify(
+        options?.clientRequestId
+          ? { content, clientRequestId: options.clientRequestId }
+          : { content }
+      ),
     }
   );
   if (
@@ -245,3 +286,265 @@ export async function rejectThinkActionRequest(
   }
   return data;
 }
+
+export async function transcribeThinkVoiceRequest(
+  token: string,
+  input: { audioBase64: string; mimeType: string },
+  options?: { signal?: AbortSignal; timeoutMs?: number }
+): Promise<ThinkTranscribeVoiceResult> {
+  const normalizedMimeType = normalizeVoiceMimeType(input.mimeType);
+  if (!normalizedMimeType) {
+    throw new ThinkApiError({
+      message: 'Unsupported audio format for transcription.',
+      status: 400,
+      code: 'UNSUPPORTED_VOICE_MIME',
+    });
+  }
+
+  const trimmedBase64 = input.audioBase64.trim();
+  if (!trimmedBase64 || trimmedBase64.startsWith('data:')) {
+    throw new ThinkApiError({
+      message: 'Recorded audio payload is invalid.',
+      status: 400,
+      code: 'INVALID_VOICE_PAYLOAD',
+    });
+  }
+
+  const estimatedBytes = estimateDecodedBase64Bytes(trimmedBase64);
+  if (estimatedBytes < VOICE_MIN_AUDIO_BYTES) {
+    throw new ThinkApiError({
+      message: 'Recorded audio is too short or empty. Please try speaking again.',
+      status: 400,
+      code: 'VOICE_AUDIO_TOO_SHORT',
+    });
+  }
+  if (estimatedBytes > VOICE_MAX_AUDIO_BYTES) {
+    throw new ThinkApiError({
+      message: 'Voice recording exceeds the 4 MB upload limit. Please record a shorter clip.',
+      status: 413,
+      code: 'VOICE_AUDIO_TOO_LARGE',
+    });
+  }
+
+  if (options?.signal?.aborted) {
+    const abortErr = new Error('Transcription cancelled');
+    abortErr.name = 'AbortError';
+    throw abortErr;
+  }
+
+  const timeoutMs = options?.timeoutMs ?? 35_000;
+  const controller = new AbortController();
+  let timedOut = false;
+
+  const onCallerAbort = () => {
+    controller.abort();
+  };
+  options?.signal?.addEventListener('abort', onCallerAbort, { once: true });
+
+  const timeoutHandle = globalThis.setTimeout(() => {
+    timedOut = true;
+    controller.abort();
+  }, timeoutMs);
+
+  try {
+    const data = await requestJson<ThinkTranscribeVoiceResult>(
+      '/api/think/voice/transcribe',
+      token,
+      {
+        method: 'POST',
+        body: JSON.stringify({
+          audioBase64: trimmedBase64,
+          mimeType: normalizedMimeType,
+        }),
+        signal: controller.signal,
+      }
+    );
+
+    if (
+      typeof data.transcript !== 'string' ||
+      typeof data.truncated !== 'boolean' ||
+      typeof data.model !== 'string'
+    ) {
+      throw createInvalidResponseError();
+    }
+
+    return data;
+  } catch (error) {
+    if (timedOut && !(options?.signal?.aborted)) {
+      throw new ThinkApiError({
+        message: 'Voice transcription timed out. Please try again or type your prompt.',
+        status: 408,
+        code: 'VOICE_TRANSCRIBE_TIMEOUT',
+      });
+    }
+    throw error;
+  } finally {
+    globalThis.clearTimeout(timeoutHandle);
+    options?.signal?.removeEventListener('abort', onCallerAbort);
+  }
+}
+
+export async function fetchThinkSpeechAudio(
+  token: string,
+  messageId: number,
+  options?: {
+    voiceName?: ThinkPrebuiltVoiceName;
+    signal?: AbortSignal;
+    timeoutMs?: number;
+  }
+): Promise<ThinkSpeechAudioResult> {
+  if (!Number.isInteger(messageId) || messageId <= 0) {
+    throw new ThinkApiError({
+      message: 'A valid persisted assistant message ID is required for spoken playback.',
+      status: 400,
+      code: 'INVALID_MESSAGE_ID',
+    });
+  }
+
+  if (options?.signal?.aborted) {
+    const abortErr = new Error('Speech synthesis cancelled');
+    abortErr.name = 'AbortError';
+    throw abortErr;
+  }
+
+  const timeoutMs = options?.timeoutMs ?? 40_000;
+  const controller = new AbortController();
+  let timedOut = false;
+
+  const onCallerAbort = () => {
+    controller.abort();
+  };
+  options?.signal?.addEventListener('abort', onCallerAbort, { once: true });
+
+  const timeoutHandle = globalThis.setTimeout(() => {
+    timedOut = true;
+    controller.abort();
+  }, timeoutMs);
+
+  try {
+    const response = await fetch('/api/think/voice/speak', {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${token}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify(
+        options?.voiceName
+          ? { messageId, voiceName: options.voiceName }
+          : { messageId }
+      ),
+      signal: controller.signal,
+    });
+
+    const contentType = response.headers?.get?.('content-type')?.toLowerCase() ?? '';
+
+    if (!response.ok) {
+      let payload: unknown = null;
+      let rawText = '';
+      if (typeof response.text === 'function') {
+        rawText = await response.text().catch(() => '');
+        if (rawText.trim().length > 0) {
+          try {
+            payload = JSON.parse(rawText);
+          } catch {
+            payload = null;
+          }
+        }
+      }
+
+      if (
+        !isPlainObject(payload) &&
+        (contentType.includes('text/html') || rawText.trimStart().startsWith('<'))
+      ) {
+        const isWarmupPage =
+          rawText.includes('warmup_start_time') || rawText.includes('Starting Server');
+        throw new ThinkApiError({
+          message: isWarmupPage
+            ? 'THINK was temporarily unavailable or restarting while generating speech. Please retry.'
+            : 'THINK received an unexpected HTML response instead of audio. Please retry.',
+          status: 502,
+          code: 'UNEXPECTED_HTML_RESPONSE',
+        });
+      }
+
+      const errObj = isPlainObject(payload) ? payload : null;
+      const message =
+        errObj && typeof errObj.error === 'string'
+          ? errObj.error
+          : `Speech synthesis failed with status ${response.status}`;
+
+      throw new ThinkApiError({
+        message,
+        status: response.status,
+        code: errObj && typeof errObj.code === 'string' ? errObj.code : undefined,
+        retryAfterSeconds:
+          errObj && typeof errObj.retryAfterSeconds === 'number'
+            ? errObj.retryAfterSeconds
+            : undefined,
+      });
+    }
+
+    if (contentType.includes('text/html')) {
+      const rawText = typeof response.text === 'function' ? await response.text().catch(() => '') : '';
+      const isWarmupPage =
+        rawText.includes('warmup_start_time') || rawText.includes('Starting Server');
+      throw new ThinkApiError({
+        message: isWarmupPage
+          ? 'THINK was temporarily unavailable or restarting while generating speech. Please retry.'
+          : 'THINK received an unexpected HTML response instead of audio. Please retry.',
+        status: 502,
+        code: 'UNEXPECTED_HTML_RESPONSE',
+      });
+    }
+
+    if (contentType && !contentType.includes('audio/')) {
+      throw new ThinkApiError({
+        message: 'THINK returned an invalid audio response format. Please try again.',
+        status: 502,
+        code: 'INVALID_AUDIO_RESPONSE',
+      });
+    }
+
+    if (typeof response.blob !== 'function') {
+      throw new ThinkApiError({
+        message: 'Browser response could not be decoded into audio.',
+        status: 502,
+        code: 'INVALID_AUDIO_RESPONSE',
+      });
+    }
+
+    const blob = await response.blob();
+    if (!blob || blob.size === 0) {
+      throw new ThinkApiError({
+        message: 'THINK returned an empty audio clip. Please try again.',
+        status: 502,
+        code: 'EMPTY_AUDIO_RESPONSE',
+      });
+    }
+
+    const modelHeader = response.headers?.get?.('x-think-voice-model') ?? null;
+    const truncatedHeader =
+      response.headers?.get?.('x-think-speech-truncated')?.toLowerCase() === 'true';
+
+    return {
+      blob,
+      mimeType: contentType.split(';')[0]?.trim() || blob.type || 'audio/wav',
+      model: modelHeader,
+      truncated: truncatedHeader,
+    };
+  } catch (error) {
+    if (timedOut && !(options?.signal?.aborted)) {
+      throw new ThinkApiError({
+        message: 'Spoken reply generation timed out. Please try again.',
+        status: 408,
+        code: 'VOICE_SPEAK_TIMEOUT',
+      });
+    }
+    throw error;
+  } finally {
+    globalThis.clearTimeout(timeoutHandle);
+    options?.signal?.removeEventListener('abort', onCallerAbort);
+  }
+}
+
+

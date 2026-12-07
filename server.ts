@@ -22,15 +22,17 @@ async function startServer() {
   const port = Number(process.env.PORT) || 3000;
   const isProduction = process.env.NODE_ENV === 'production';
 
-  app.use(express.json({ limit: '1mb' }));
+  const defaultJsonParser = express.json({ limit: '1mb' });
 
-  // Malformed JSON payload guard for API requests
-  app.use((err: unknown, req: Request, res: Response, next: NextFunction) => {
-    if (err instanceof SyntaxError && 'body' in err && req.path.startsWith('/api')) {
-      res.status(400).json({ error: 'Invalid JSON request body' });
+  // Keep global JSON limit at 1mb; POST /api/think/voice/transcribe parses up to 6mb
+  // after requireAuth inside thinkRouter so unauthenticated large uploads fail fast.
+  app.use((req: Request, res: Response, next: NextFunction) => {
+    const normalizedPath = req.path.replace(/\/+$/, '');
+    if (req.method === 'POST' && normalizedPath === '/api/think/voice/transcribe') {
+      next();
       return;
     }
-    next(err);
+    defaultJsonParser(req, res, next);
   });
 
   app.get('/api/health', (_req: Request, res: Response) => {
@@ -51,6 +53,22 @@ async function startServer() {
 
   app.use('/api', (_req: Request, res: Response) => {
     res.status(404).json({ error: 'API endpoint not found' });
+  });
+
+  // Malformed JSON and payload-size guard covering both global 1mb and route-local 6mb parsers
+  app.use((err: unknown, req: Request, res: Response, next: NextFunction) => {
+    if (req.path.startsWith('/api')) {
+      const errObj = err as { type?: string; status?: number } | null;
+      if (err instanceof SyntaxError && 'body' in err) {
+        res.status(400).json({ error: 'Invalid JSON request body' });
+        return;
+      }
+      if (errObj?.type === 'entity.too.large' || errObj?.status === 413) {
+        res.status(413).json({ error: 'Request payload exceeds the allowed size limit.' });
+        return;
+      }
+    }
+    next(err);
   });
 
   if (!isProduction) {

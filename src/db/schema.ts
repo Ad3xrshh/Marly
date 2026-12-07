@@ -104,6 +104,7 @@ export interface ThinkMessageMeta {
   context?: ThinkMessageContextMetaRecord;
   insufficientContext?: boolean;
   uncertaintyNote?: string | null;
+  clientRequestId?: string;
 }
 
 export const users = pgTable('users', {
